@@ -12,7 +12,7 @@ router.post("/addClass", authMiddleWare, async (req, res) => {
     });
   }
     const { name, description} = req.body;
-    const newClass = new Class({ name, description, institution: req.user.institution , createdBy: req.user.id });
+    const newClass = new Class({ name, description, institution: req.user.institution._id , createdBy: req.user.id });
     await newClass.save();
 
     return res.status(201).json({
@@ -24,7 +24,7 @@ router.post("/addClass", authMiddleWare, async (req, res) => {
 
 router.get("/getClasses", authMiddleWare, async (req, res) => {
     try {
-        const classes = await Class.find({ institution: req.user.institution }).populate("institution", "name");
+        const classes = await Class.find({ institution: req.user.institution._id }).populate("institution", "name");
         return res.status(200).json({
             message: "Classes fetched successfully",
             success: true,
@@ -53,7 +53,7 @@ router.put("/updateClass/:classId", authMiddleWare, async (req, res) => {
     try {
         const updatedClass = await Class.findByIdAndUpdate(
             classId,
-            { institution: req.user.institution },
+            { institution: req.user.institution._id },
             { name, description },
             { new: true }
         );

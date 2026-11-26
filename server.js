@@ -103,6 +103,7 @@ const generateMonthlyFees = async () => {
           registration: registration._id,
           month,
           actualFee,
+          institution: registration.institution,
           discount,
           finalFee,
           amountPaid: 0,

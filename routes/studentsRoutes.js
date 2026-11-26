@@ -498,6 +498,218 @@ router.put("/addIsActiveToAllStudents", async (req, res) => {
 /* Fees                                                                */
 /* ------------------------------------------------------------------ */
 
+
+/* ------------------------------------------------------------------ */
+/* Fee overview (one row per student for a given month)               */
+/*                                                                    */
+/* Paste this into your students router, in the "Fees" section.       */
+/* It uses helpers already defined in that file: requireInstitution,  */
+/* shapeStudent, and the Student / Registration / StudentFee models.  */
+/* ------------------------------------------------------------------ */
+
+router.get(
+  "/getFeeOverview",
+  authMiddleWare,
+  requireInstitution,
+  async (req, res) => {
+    try {
+      if (req.user.role !== "admin") {
+        return res.status(403).json({
+          message: "Unauthorized, only admins can view the fee overview",
+          success: false,
+        });
+      }
+
+      // "YYYY-MM" (same format StudentFee.month uses) or "all" for all time
+      const { month } = req.query;
+      const isAllTime = month === "all";
+      if (!isAllTime && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month || "")) {
+        return res.status(400).json({
+          message: "Month is required in YYYY-MM format, or use month=all",
+          success: false,
+        });
+      }
+
+      const institutionId = req.user.institution._id || req.user.institution;
+
+      const registrations = await Registration.find({
+        institution: institutionId,
+      }).select("_id student");
+
+      if (registrations.length === 0) {
+        return res.json({ success: true, month, rows: [] });
+      }
+
+      const regIds = registrations.map((r) => r._id);
+      const studentIds = registrations.map((r) => r.student);
+
+      /* ---------------- All-time mode: one row per student ---------------- */
+      if (isAllTime) {
+        const [allTimeAgg, allStudents] = await Promise.all([
+          StudentFee.aggregate([
+            { $match: { registration: { $in: regIds } } },
+            {
+              $group: {
+                _id: "$registration",
+                totalFee: { $sum: "$finalFee" },
+                totalPaid: { $sum: "$amountPaid" },
+                totalRemaining: { $sum: "$remainingFee" },
+                monthsCount: { $sum: 1 },
+                // $min ignores nulls, so this is the oldest month with a balance
+                oldestUnpaidMonth: {
+                  $min: {
+                    $cond: [{ $gt: ["$remainingFee", 0] }, "$month", null],
+                  },
+                },
+              },
+            },
+          ]),
+          Student.find({ _id: { $in: studentIds } }).select(
+            "-password -securityAnswer -securityQuestion",
+          ),
+        ]);
+
+        const totalsByReg = new Map(allTimeAgg.map((a) => [String(a._id), a]));
+        const allStudentById = new Map(
+          allStudents.map((s) => [String(s._id), s]),
+        );
+
+        const allRows = [];
+        for (const reg of registrations) {
+          const t = totalsByReg.get(String(reg._id));
+          if (!t) continue; // no fee ever generated for this registration
+
+          const studentDoc = allStudentById.get(String(reg.student));
+          if (!studentDoc) continue;
+          const student = shapeStudent(studentDoc, institutionId);
+
+          let status = "unpaid";
+          if (t.totalFee > 0 && t.totalRemaining <= 0) status = "paid";
+          else if (t.totalPaid > 0) status = "partial";
+
+          allRows.push({
+            registrationId: reg._id,
+            studentId: student._id,
+            name: student.name,
+            rollNumber: student.rollNumber,
+            classInfo: student.classInfo,
+            fatherName: student.fatherName,
+            fatherContact: student.fatherContact,
+            contact: student.contact,
+            isActive: student.isActive !== false,
+
+            hasFee: true,
+            feeId: null,
+            finalFee: t.totalFee,
+            amountPaid: t.totalPaid,
+            remainingFee: t.totalRemaining,
+            status,
+            dueDate: null,
+            arrears: 0,
+
+            monthsCount: t.monthsCount,
+            oldestUnpaidMonth: t.oldestUnpaidMonth || null,
+
+            fee: null,
+            student,
+          });
+        }
+
+        allRows.sort((a, b) =>
+          String(a.rollNumber || "").localeCompare(
+            String(b.rollNumber || ""),
+            undefined,
+            { numeric: true },
+          ),
+        );
+
+        return res.json({ success: true, month: "all", rows: allRows });
+      }
+
+      /* ---------------- Single-month mode ---------------- */
+      const [monthFees, arrearsAgg, students] = await Promise.all([
+        // Fees generated for the selected month
+        StudentFee.find({ registration: { $in: regIds }, month }),
+
+        // Unpaid balance from every month BEFORE the selected one
+        StudentFee.aggregate([
+          {
+            $match: {
+              registration: { $in: regIds },
+              month: { $lt: month },
+              remainingFee: { $gt: 0 },
+            },
+          },
+          { $group: { _id: "$registration", arrears: { $sum: "$remainingFee" } } },
+        ]),
+
+        Student.find({ _id: { $in: studentIds } }).select(
+          "-password -securityAnswer -securityQuestion",
+        ),
+      ]);
+
+      const feeByReg = new Map(monthFees.map((f) => [String(f.registration), f]));
+      const arrearsByReg = new Map(
+        arrearsAgg.map((a) => [String(a._id), a.arrears]),
+      );
+      const studentById = new Map(students.map((s) => [String(s._id), s]));
+
+      const rows = [];
+      for (const reg of registrations) {
+        const fee = feeByReg.get(String(reg._id));
+        const arrears = arrearsByReg.get(String(reg._id)) || 0;
+
+        // Skip students with nothing to show for this month
+        if (!fee && arrears === 0) continue;
+
+        const studentDoc = studentById.get(String(reg.student));
+        if (!studentDoc) continue;
+
+        const student = shapeStudent(studentDoc, institutionId);
+
+        rows.push({
+          registrationId: reg._id,
+          studentId: student._id,
+          name: student.name,
+          rollNumber: student.rollNumber,
+          classInfo: student.classInfo,
+          fatherName: student.fatherName,
+          fatherContact: student.fatherContact,
+          contact: student.contact,
+          isActive: student.isActive !== false,
+
+          hasFee: !!fee,
+          feeId: fee ? fee._id : null,
+          finalFee: fee ? fee.finalFee : 0,
+          amountPaid: fee ? fee.amountPaid : 0,
+          remainingFee: fee ? fee.remainingFee : 0,
+          status: fee ? fee.status : "none",
+          dueDate: fee ? fee.dueDate : null,
+          arrears,
+
+          // Full objects, used by the voucher page
+          fee: fee || null,
+          student,
+        });
+      }
+
+      rows.sort((a, b) =>
+        String(a.rollNumber || "").localeCompare(String(b.rollNumber || ""), undefined, {
+          numeric: true,
+        }),
+      );
+
+      return res.json({ success: true, month, rows });
+    } catch (error) {
+      console.error("Fee overview error:", error);
+      return res.status(500).json({
+        message: "Error occurred while fetching fee overview",
+        success: false,
+      });
+    }
+  },
+);
+
 router.post("/studentFee", authMiddleWare, requireInstitution, async (req, res) => {
   const { registrationId } = req.body;
 

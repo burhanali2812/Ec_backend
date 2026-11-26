@@ -35,6 +35,9 @@ const findTeacherAssignment = (course, teacherId) => {
 // values for whichever institution this request is scoped to, so
 // existing response shapes (student.rollNumber, student.classInfo)
 // keep working for the frontend unchanged.
+//
+// Takes a plain institution id (not the populated object) - every call
+// site below passes req.user.institution._id explicitly.
 const getEnrollmentFields = (student, institutionId) => {
   const enrollment = (student?.enrollments || []).find(
     (e) => e.institution?.toString() === institutionId?.toString(),
@@ -75,6 +78,12 @@ const findHolidayForDate = async (dateStr) => {
 // delete/update-by-id routes, which previously had no ownership check
 // at all - any admin, at any institution, could act on any attendance
 // record by guessing or being given its ID.
+//
+// Takes a plain institution id - every call site passes
+// req.user.institution._id explicitly (req.user.institution is the
+// populated Institution object, so calling .toString() on it directly,
+// without ._id, would compare against "[object Object]" and never
+// match - that was a real bug in the previous version of this file).
 const attendanceBelongsToInstitution = async (attendance, institutionId) => {
   if (!attendance) return false;
   const registration = await Registration.findById(attendance.registration);
@@ -86,7 +95,7 @@ router.get("/myCourses", authMiddleWare, requireInstitution, async (req, res) =>
   try {
     const courses = await Course.find({
       "assignments.teacher": req.user.id,
-      institution: req.user.institution,
+      institution: req.user.institution._id,
     }).populate("assignments.teacher", "name email");
 
     return res.json({ success: true, courses });
@@ -100,7 +109,7 @@ router.get("/classes/:courseId", authMiddleWare, requireInstitution, async (req,
     const { courseId } = req.params;
     const course = await Course.findOne({
       _id: courseId,
-      institution: req.user.institution,
+      institution: req.user.institution._id,
     }).populate("assignments.teacher", "name email");
 
     if (!course) {
@@ -177,7 +186,7 @@ router.get("/session", authMiddleWare, requireInstitution, async (req, res) => {
 
     const course = await Course.findOne({
       _id: courseId,
-      institution: req.user.institution,
+      institution: req.user.institution._id,
     });
 
     if (!course) {
@@ -214,7 +223,7 @@ router.get("/session", authMiddleWare, requireInstitution, async (req, res) => {
 
     const registrations = await Registration.find({
       classInfo,
-      institution: req.user.institution,
+      institution: req.user.institution._id,
       aboutCourse: {
         $elemMatch: { course: courseId },
       },
@@ -294,7 +303,7 @@ router.get("/session", authMiddleWare, requireInstitution, async (req, res) => {
         // rollNumber/classInfo come from this student's enrollment at
         // THIS institution, since they now vary per institution.
         const { rollNumber, classInfo: studentClassInfo } =
-          getEnrollmentFields(student, req.user.institution);
+          getEnrollmentFields(student, req.user.institution._id);
 
         return {
           _id: student._id,
@@ -389,7 +398,7 @@ router.post("/markAttendance", authMiddleWare, requireInstitution, async (req, r
 
     const course = await Course.findOne({
       _id: courseId,
-      institution: req.user.institution,
+      institution: req.user.institution._id,
     });
     if (!course) {
       return res.status(404).json({
@@ -434,7 +443,7 @@ router.post("/markAttendance", authMiddleWare, requireInstitution, async (req, r
       const registration = await Registration.findOne({
         student: studentId,
         classInfo,
-        institution: req.user.institution,
+        institution: req.user.institution._id,
         aboutCourse: { $elemMatch: { course: courseId } },
       });
 
@@ -455,11 +464,13 @@ router.post("/markAttendance", authMiddleWare, requireInstitution, async (req, r
           registration: registration._id,
           course: courseId,
           date: dateObj,
+          
         },
         {
           $set: {
             registration: registration._id,
             course: courseId,
+            institution: req.user.institution._id,
             classInfo,
             date: dateObj,
             topic: String(topic).trim(),
@@ -482,10 +493,9 @@ router.post("/markAttendance", authMiddleWare, requireInstitution, async (req, r
 
       saved.percentage = percentage;
       await saved.save();
-      // FIXED: notifyAttendanceUploaded now requires an institution
-      // (Notification.institution is required: true on the schema).
-      // course.institution is already on hand here since courses are
-      // institution-scoped.
+      // notifyAttendanceUploaded requires an institution (Notification
+      // schema has institution: required: true). course.institution is
+      // already a plain id here.
       await notifyAttendanceUploaded([studentId], {
         courseName: course.title,
         date: dateObj.toISOString().split("T")[0],
@@ -505,6 +515,7 @@ router.post("/markAttendance", authMiddleWare, requireInstitution, async (req, r
     return res.status(500).json({
       success: false,
       message: "Server error",
+      error: error.message,
     });
   }
 });
@@ -515,12 +526,8 @@ router.post(
   authMiddleWare,
   requireInstitution,
   async (req, res) => {
-    // FIXED: the old check was `Course.assignments.includes(req.user.id)`,
-    // which reads a property on the Mongoose MODEL (not a document) -
-    // `Course.assignments` is always undefined, so `.includes` would throw
-    // or the condition would never meaningfully pass. This now does the
-    // real check: only a teacher actually assigned to this course+class
-    // (or an admin) may update a single student's attendance.
+    // Only a teacher actually assigned to this course+class (or an
+    // admin) may update a single student's attendance.
     if (req.user.role !== "teacher" && req.user.role !== "admin") {
       return res.status(403).json({
         success: false,
@@ -548,7 +555,7 @@ router.post(
 
       const course = await Course.findOne({
         _id: courseId,
-        institution: req.user.institution,
+        institution: req.user.institution._id,
       });
       if (!course) {
         return res
@@ -575,7 +582,7 @@ router.post(
 
       const registration = await Registration.findOne({
         student: studentId,
-        institution: req.user.institution,
+        institution: req.user.institution._id,
         aboutCourse: { $elemMatch: { course: courseId } },
       });
 
@@ -630,7 +637,7 @@ router.get("/studentStats/:courseId", authMiddleWare, requireInstitution, async 
 
     const registration = await Registration.findOne({
       student: studentId,
-      institution: req.user.institution,
+      institution: req.user.institution._id,
       aboutCourse: { $elemMatch: { course: courseId } },
     });
 
@@ -810,12 +817,15 @@ router.get(
         }
       }
 
-      // FIXED: classInfo/isActive now live inside enrollments, scoped per
+      // classInfo/isActive now live inside enrollments, scoped per
       // institution, so this can no longer query Student.find({classInfo})
       // directly - it has to match the enrollment for THIS institution.
       const students = await Student.find({
         enrollments: {
-          $elemMatch: { classInfo: className, institution: req.user.institution },
+          $elemMatch: {
+            classInfo: className,
+            institution: req.user.institution._id,
+          },
         },
       });
 
@@ -823,7 +833,7 @@ router.get(
 
       const registrations = await Registration.find({
         student: { $in: studentIds },
-        institution: req.user.institution,
+        institution: req.user.institution._id,
       });
 
       const registrationIds = registrations.map((r) => r._id);
@@ -853,7 +863,7 @@ router.get(
         const d = new Date(record.date);
         const studentDoc = record.registration?.student;
         const { rollNumber } = studentDoc
-          ? getEnrollmentFields(studentDoc, req.user.institution)
+          ? getEnrollmentFields(studentDoc, req.user.institution._id)
           : {};
 
         return {
@@ -912,11 +922,9 @@ router.get("/getStudentAttendance", authMiddleWare, requireInstitution, async (r
     // and Academy doesn't show mixed attendance from both.
     const registrations = await Registration.find({
       student: studentId,
-      institution: req.user.institution,
+      institution: req.user.institution._id,
     });
     const registrationIds = registrations.map((r) => r._id);
-    console.log("Registrations found:", registrations.length);
-    console.log("Registration IDs:", registrationIds);
 
     if (registrationIds.length === 0) {
       return res.status(200).json({
@@ -946,13 +954,6 @@ router.get("/getStudentAttendance", authMiddleWare, requireInstitution, async (r
       }
     }
 
-    console.log("Fetching attendance for student:", {
-      studentId,
-      startDate,
-      endDate,
-      queryFilter,
-    });
-
     // Fetch attendance records WITH date filter
     const attendanceRecords = await Attendance.find(queryFilter)
       .populate("course", "title")
@@ -965,11 +966,6 @@ router.get("/getStudentAttendance", authMiddleWare, requireInstitution, async (r
         },
       })
       .sort({ date: -1 });
-
-    console.log(
-      "Attendance records found (with filter):",
-      attendanceRecords.length,
-    );
 
     res.status(200).json({
       message: "Student attendance records fetched successfully",
@@ -1009,11 +1005,11 @@ router.delete(
         });
       }
 
-      // FIXED: previously any admin could delete any attendance record by
-      // ID, with no check that it belonged to their own institution.
+      // Previously any admin could delete any attendance record by ID,
+      // with no check that it belonged to their own institution.
       const owned = await attendanceBelongsToInstitution(
         attendance,
-        req.user.institution,
+        req.user.institution._id,
       );
       if (!owned) {
         return res.status(404).json({
@@ -1071,10 +1067,10 @@ router.post(
         });
       }
 
-      // FIXED: same missing ownership check as deleteAttendance above.
+      // Same ownership check as deleteAttendance above.
       const owned = await attendanceBelongsToInstitution(
         attendanceRecord,
-        req.user.institution,
+        req.user.institution._id,
       );
       if (!owned) {
         return res.status(404).json({
@@ -1204,7 +1200,7 @@ router.put(
       // one admin's action.
       const registrations = await Registration.find({
         student: studentId,
-        institution: req.user.institution,
+        institution: req.user.institution._id,
       }).select("_id");
 
       if (!registrations.length) {
